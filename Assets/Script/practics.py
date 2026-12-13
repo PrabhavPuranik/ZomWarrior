@@ -1,99 +1,45 @@
-from fastapi import HTTPException
-from sqlalchemy import select, or_
-from sqlalchemy.exc import IntegrityError
+from typing import Literal
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
-from app.models import Customer, CustomerTag, CustomerConsent
-from app.schemas import CustomerCreate, CustomerUpdate, ConsentItem
+from app.database import get_db
+from app.schemas import CustomerCreate, CustomerUpdate, ConsentItem, CustomerOut, CustomerListOut
+from app.services import customer_service
+
+router = APIRouter(prefix="/customers", tags=["Customers"])
 
 
-def to_dict(c: Customer) -> dict:
-    return {
-        "id": c.id,
-        "email": c.email,
-        "name": c.name,
-        "attributes": c.attributes,
-        "created_at": c.created_at,
-        "tags": [t.tag for t in c.tags],
-        "consents": [{"channel": x.channel, "opted_in": x.opted_in} for x in c.consents],
-    }
+@router.post("", response_model=CustomerOut, status_code=201)
+async def create(payload: CustomerCreate, db: AsyncSession = Depends(get_db)):
+    return await customer_service.create_customer(db, payload)
 
 
-async def get_customer(db: AsyncSession, customer_id: int) -> Customer:
-    q = (
-        select(Customer)
-        .where(Customer.id == customer_id, Customer.is_deleted == False)
-        .options(selectinload(Customer.tags), selectinload(Customer.consents))
-    )
-    customer = (await db.execute(q)).scalar_one_or_none()
-    if not customer:
-        raise HTTPException(404, "Customer not found")
-    return customer
+@router.get("", response_model=CustomerListOut)
+async def get_all(
+    search: str | None = None,
+    tag: str | None = None,
+    sort: Literal["asc", "desc"] = "desc",
+    cursor: int | None = None,
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    return await customer_service.list_customers(db, search, tag, sort, cursor, limit)
 
 
-async def create_customer(db: AsyncSession, data: CustomerCreate) -> dict:
-    c = Customer(email=data.email.lower(), name=data.name, attributes=data.attributes)
-    c.tags = [CustomerTag(tag=t.lower()) for t in set(data.tags)]
-
-    given = {x.channel: x.opted_in for x in data.consents}
-    c.consents = [CustomerConsent(channel=ch, opted_in=given.get(ch, True)) for ch in ("email", "sms", "push")]
-
-    db.add(c)
-    try:
-        await db.flush()
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(409, "Email already exists")
-
-    return to_dict(await get_customer(db, c.id))
+@router.get("/{customer_id}", response_model=CustomerOut)
+async def get_one(customer_id: int, db: AsyncSession = Depends(get_db)):
+    return customer_service.to_dict(await customer_service.get_customer(db, customer_id))
 
 
-async def list_customers(db: AsyncSession, search: str | None, tag: str | None, sort: str, cursor: int | None, limit: int):
-    q = select(Customer).where(Customer.is_deleted == False).options(selectinload(Customer.tags), selectinload(Customer.consents))
-
-    if search:
-        q = q.where(or_(Customer.name.ilike(f"%{search}%"), Customer.email.ilike(f"%{search}%")))
-    if tag:
-        q = q.join(CustomerTag).where(CustomerTag.tag == tag.lower())
-    if cursor:
-        q = q.where(Customer.id < cursor if sort == "desc" else Customer.id > cursor)
-
-    q = q.order_by(Customer.id.desc() if sort == "desc" else Customer.id.asc()).limit(limit + 1)
-    rows = list((await db.execute(q)).scalars().unique().all())
-
-    has_more = len(rows) > limit
-    items = rows[:limit]
-    return {"items": [to_dict(x) for x in items], "next_cursor": items[-1].id if has_more else None}
+@router.patch("/{customer_id}", response_model=CustomerOut)
+async def update(customer_id: int, payload: CustomerUpdate, db: AsyncSession = Depends(get_db)):
+    return await customer_service.update_customer(db, customer_id, payload)
 
 
-async def update_customer(db: AsyncSession, customer_id: int, data: CustomerUpdate) -> dict:
-    c = await get_customer(db, customer_id)
-    if data.email is not None:
-        c.email = data.email.lower()
-    if data.name is not None:
-        c.name = data.name
-    if data.attributes is not None:
-        c.attributes = data.attributes
-    if data.tags is not None:
-        c.tags = [CustomerTag(tag=t.lower()) for t in set(data.tags)]
-
-    try:
-        await db.flush()
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(409, "Email already exists")
-    return to_dict(c)
+@router.delete("/{customer_id}", status_code=204)
+async def delete(customer_id: int, db: AsyncSession = Depends(get_db)):
+    await customer_service.delete_customer(db, customer_id)
 
 
-async def delete_customer(db: AsyncSession, customer_id: int):
-    c = await get_customer(db, customer_id)
-    c.is_deleted = True
-
-
-async def set_consent(db: AsyncSession, customer_id: int, data: ConsentItem) -> dict:
-    c = await get_customer(db, customer_id)
-    for item in c.consents:
-        if item.channel == data.channel:
-            item.opted_in = data.opted_in
-    await db.flush()
-    return to_dict(c)
+@router.put("/{customer_id}/consents", response_model=CustomerOut)
+async def update_consent(customer_id: int, payload: ConsentItem, db: AsyncSession = Depends(get_db)):
+    return await customer_service.set_consent(db, customer_id, payload)
