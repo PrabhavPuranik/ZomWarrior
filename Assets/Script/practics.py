@@ -1,48 +1,42 @@
-import time
-import pytest
-from httpx import AsyncClient, ASGITransport
-from sqlalchemy import insert
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from app.main import app
-from app.database import Base, get_db
-from app.models import Customer
+from datetime import datetime, timezone
+from sqlalchemy import String, Boolean, DateTime, ForeignKey, JSON, Index, UniqueConstraint, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.database import Base
 
 
-@pytest.fixture
-async def client():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    Session = async_sessionmaker(engine, expire_on_commit=False)
+class Customer(Base):
+    __tablename__ = "customers"
 
-    async def override_db():
-        async with Session() as s:
-            yield s
-            await s.commit()
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255))
+    name: Mapped[str] = mapped_column(String(255))
+    attributes: Mapped[dict] = mapped_column(JSON, default=dict)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
-    app.dependency_overrides[get_db] = override_db
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        ac.session_factory = Session
-        yield ac
-    app.dependency_overrides.clear()
+    tags: Mapped[list["CustomerTag"]] = relationship(back_populates="customer", cascade="all, delete-orphan")
+    consents: Mapped[list["CustomerConsent"]] = relationship(back_populates="customer", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index("uq_active_email", "email", unique=True, sqlite_where=text("is_deleted = 0")),
+        Index("ix_customer_cursor", "is_deleted", "id"),
+    )
 
 
-@pytest.mark.anyio
-async def test_crud_and_100k_speed(client):
-    # Create, duplicate 409, soft delete, reuse email
-    r1 = await client.post("/customers", json={"email": "a@test.com", "name": "Alice", "tags": ["vip"]})
-    assert r1.status_code == 201
-    assert (await client.post("/customers", json={"email": "a@test.com", "name": "Dup"})).status_code == 409
-    assert (await client.delete(f"/customers/{r1.json()['id']}")).status_code == 204
-    assert (await client.post("/customers", json={"email": "a@test.com", "name": "Alice2"})).status_code == 201
+class CustomerTag(Base):
+    __tablename__ = "customer_tags"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"))
+    tag: Mapped[str] = mapped_column(String(100), index=True)
+    customer: Mapped["Customer"] = relationship(back_populates="tags")
+    __table_args__ = (UniqueConstraint("customer_id", "tag"),)
 
-    # 100k benchmark (< 300 ms)
-    async with client.session_factory() as s:
-        rows = [{"email": f"u{i}@test.com", "name": f"User {i}", "attributes": {}} for i in range(100_000)]
-        for i in range(0, 100_000, 10_000):
-            await s.execute(insert(Customer), rows[i : i + 10_000])
-        await s.commit()
 
-    t0 = time.perf_counter()
-    res = await client.get("/customers?limit=50&cursor=50000")
-    assert res.status_code == 200 and (time.perf_counter() - t0) * 1000 < 300
+class CustomerConsent(Base):
+    __tablename__ = "customer_consents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"))
+    channel: Mapped[str] = mapped_column(String(20))  # email, sms, push
+    opted_in: Mapped[bool] = mapped_column(Boolean, default=True)
+    customer: Mapped["Customer"] = relationship(back_populates="consents")
+    __table_args__ = (UniqueConstraint("customer_id", "channel"),)
